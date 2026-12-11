@@ -125,7 +125,7 @@ jobs:
           [ "$rc" -eq 0 ]
           for t in upstream:z80 machines:sandbox state:every-frame tape:loading input:buttons \
                    input:tape-and-reset state:other-process snapshot:load settings:refused roms:built-in \
-                   frontend:picture frontend:states frontend:movie frontend:firmware; do
+                   frontend:picture frontend:states frontend:movie frontend:firmware frontend:turbo-states; do
             grep -q "^$t  *PASS " gate.out || { echo "$t did not pass"; exit 1; }
           done
 

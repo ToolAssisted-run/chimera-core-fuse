@@ -431,6 +431,7 @@ if [ -z "$chimera_root" ] || [ ! -x "$engine" ] || [ ! -f "$package" ]; then
 	report "frontend:states" SKIP "$why"
 	report "frontend:movie" SKIP "$why"
 	report "frontend:firmware" SKIP "$why"
+	report "frontend:turbo-states" SKIP "$why"
 else
 	fe_frames=500
 	shot=480
@@ -465,6 +466,17 @@ else
 		report "frontend:movie" PASS "a recorded movie's row has 43 columns for the keyboard, the tape and Reset and 5 for each joystick, and the movie recorded is the movie that was played ($held rows with a button held)"
 	else
 		report "frontend:movie" FAIL "a row is [$row] (${#row} characters); $held rows with a button; recorded $(wc -l < "$work/fe.movie") rows of $(wc -l < "$work/keys.movie")"
+	fi
+	# a Turbo seek runs frames without drawing them and stores states on the
+	# way: each must be the same bytes as a state stored after the same frames
+	# drawn, at frames whose picture is not the first one
+	crun_game "$package" "$tape" "$work/fe.movie" --settings "$se_set" --check-turbo-states 100,350,479 > "$work/fe-turbo.out" 2>&1
+	turbo_rc=$?
+	turbo="$(sed -n 's/^turbo-states frame \([0-9]*\): \(the same\|differs\).*/\1 \2/p' "$work/fe-turbo.out" | paste -sd, -)$(sed -n 's/^turbo-states   [^ ]*/;/p' "$work/fe-turbo.out" | sort -u | paste -sd' ' -)"
+	if [ "$turbo_rc" = 0 ] && [ "$(grep -c ': the same' "$work/fe-turbo.out")" = 3 ]; then
+		report "frontend:turbo-states" PASS "states stored at frames 100, 350 and 479 of the movie are the same bytes stored drawn or not, as a Turbo seek stores them: $turbo"
+	else
+		report "frontend:turbo-states" FAIL "chimera-run --check-turbo-states exit $turbo_rc: $turbo"
 	fi
 	pent_set='{"machine":"pentagon"}'
 	: > "$work/empty.movie"
