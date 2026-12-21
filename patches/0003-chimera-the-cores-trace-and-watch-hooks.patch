@@ -1,0 +1,122 @@
+diff --git a/memory_pages.c b/memory_pages.c
+index 67a7112c..24836bec 100644
+--- a/memory_pages.c
++++ b/memory_pages.c
+@@ -421,6 +421,7 @@ readbyte( libspectrum_word address )
+ {
+   libspectrum_word bank;
+   memory_page *mapping;
++  libspectrum_byte value;	/* chimera: the byte read, for the watch hook below */
+ 
+   bank = address >> MEMORY_PAGE_SIZE_LOGARITHM;
+   mapping = &memory_map_read[ bank ];
+@@ -432,34 +433,42 @@ readbyte( libspectrum_word address )
+   tstates += 3;
+ 
+   if( address < 0x4000 ) {
+-    if( opus_active && address >= 0x2800 && address < 0x3800 )
+-      return opus_read( address );
++    if( opus_active && address >= 0x2800 && address < 0x3800 ) {
++      value = opus_read( address ); goto chimera_read_done;
++    }
+ 
+     if( spectranet_paged ) {
+       if( spectranet_w5100_paged_a && address >= 0x1000 && address < 0x2000 )
+-        return spectranet_w5100_read( mapping, address );
++        { value = spectranet_w5100_read( mapping, address ); goto chimera_read_done; }
+       if( spectranet_w5100_paged_b && address >= 0x2000 && address < 0x3000 )
+-        return spectranet_w5100_read( mapping, address );
++        { value = spectranet_w5100_read( mapping, address ); goto chimera_read_done; }
+       if( address < 0x1000 )
+-        return spectranet_flash_rom_read( mapping, address );
++        { value = spectranet_flash_rom_read( mapping, address ); goto chimera_read_done; }
+       if( spectranet_flash_paged_a && address >= 0x1000 && address < 0x2000 )
+-        return spectranet_flash_rom_read( mapping, address );
++        { value = spectranet_flash_rom_read( mapping, address ); goto chimera_read_done; }
+       if( spectranet_flash_paged_b && address >= 0x2000 && address < 0x3000 )
+-        return spectranet_flash_rom_read( mapping, address );
++        { value = spectranet_flash_rom_read( mapping, address ); goto chimera_read_done; }
+     }
+ 
+     if( ttx2000s_paged && address >= 0x2000 )
+-        return ttx2000s_sram_read( address );
++        { value = ttx2000s_sram_read( address ); goto chimera_read_done; }
+ 
+     if( uspeech_available ) {
+       if( address == 0x0038 )
+         uspeech_toggle(); /* and return whatever is the "normal" value later */
+       else if( uspeech_active && ( address & 0xf000 ) == 0x1000 )
+-        return uspeech_busy();
++        { value = uspeech_busy(); goto chimera_read_done; }
+     }
+   }
+ 
+-  return mapping->page[ address & MEMORY_PAGE_SIZE_MASK ];
++  value = mapping->page[ address & MEMORY_PAGE_SIZE_MASK ];
++
++chimera_read_done:
++  /* chimera: a read watch sees the byte just read (and may replace it) */
++  if( chimera_read_watched() )
++    value = chimera_trace_read( address, value );
++
++  return value;
+ }
+ 
+ void
+@@ -478,6 +487,12 @@ writebyte( libspectrum_word address, libspectrum_byte b )
+ 
+   tstates += 3;
+ 
++  /* chimera: a write watch sees the byte about to be written (and may
++     replace it); a write to a page that is not writable still counts as
++     the access it is, it just changes nothing, as it did before */
++  if( chimera_write_watched() )
++    b = chimera_trace_write( address, b );
++
+   writebyte_internal( address, b );
+ }
+ 
+diff --git a/memory_pages.h b/memory_pages.h
+index 8598c48d..cfc73bff 100644
+--- a/memory_pages.h
++++ b/memory_pages.h
+@@ -204,6 +204,22 @@ libspectrum_byte readbyte_internal( libspectrum_word address );
+ void writebyte( libspectrum_word address, libspectrum_byte b );
+ void writebyte_internal( libspectrum_word address, libspectrum_byte b );
+ 
++/* chimera: the frontend's trace and watch hooks, answered by the core's
++   adapter (waterbox/cinterface.c). The instruction hook runs at each
++   instruction boundary, before the opcode is fetched; the read and write
++   hooks run at each readbyte and writebyte the processor makes (the
++   opcode fetch itself is readbyte_internal and does not count as a read),
++   and each returns the byte the processor then reads or writes, unchanged
++   unless a watch replaced it. The *_wanted checks are the no-work path:
++   a hook is only called while something is tracing or watching that
++   kind. None of them changes the machine. */
++int chimera_trace_wanted( void );
++void chimera_trace_instruction( libspectrum_word pc );
++int chimera_read_watched( void );
++libspectrum_byte chimera_trace_read( libspectrum_word address, libspectrum_byte value );
++int chimera_write_watched( void );
++libspectrum_byte chimera_trace_write( libspectrum_word address, libspectrum_byte value );
++
+ typedef void (*memory_display_dirty_fn)( libspectrum_word address,
+                                          libspectrum_byte b );
+ extern memory_display_dirty_fn memory_display_dirty;
+diff --git a/z80/z80_ops.c b/z80/z80_ops.c
+index 6c8aebd6..3be44f10 100755
+--- a/z80/z80_ops.c
++++ b/z80/z80_ops.c
+@@ -141,6 +141,12 @@ z80_do_opcodes( void )
+ 
+   while( tstates < event_next_event ) {
+ 
++#ifndef CORETEST
++    /* chimera: the frontend's trace line and any exec watch for the
++       instruction about to run; nothing at all when neither is on */
++    if( chimera_trace_wanted() ) chimera_trace_instruction( PC );
++
++#endif
+     /* Profiler */
+     CHECK( profile, profile_active )
+ 

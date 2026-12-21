@@ -22,6 +22,7 @@
 #include <waterbox_settings.h>
 #include <waterbox_slots.h>
 
+#include "debugger/debugger.h"
 #include "event.h"
 #include "fuse.h"
 #include "keyboard.h"
@@ -332,6 +333,304 @@ ECL_EXPORT const uint8_t *ReadBus(int32_t bus, int64_t addr, int32_t len)
 		buffer[i] = readbyte_internal((libspectrum_word)(addr + i));
 	return buffer;
 }
+
+/* ---- Trace and watches: the debugging tools (MCP trace_cpu and
+ * trace_memory, the Trace Logger, breakpoints and watchpoints) ----------
+ *
+ * Fuse is told nothing about these beyond three calls (patch 0003): at
+ * each instruction boundary, and at each readbyte/writebyte the processor
+ * makes. Everything behind those calls is here, in invisible memory, so
+ * no savestate carries it and a load keeps the watches and the tracing
+ * wish, as the engine promises. The buffer and the table are invisible
+ * for the same reason the callback address is: whichever session asks,
+ * the machine is the machine either way.
+ *
+ * One scope: the System Bus, the 64 KiB the processor sees, the same
+ * addresses its bus above uses. An opcode fetch is not a read (Fuse
+ * fetches it through readbyte_internal, as it does for its own debugger's
+ * read breakpoints); an exec watch is an instruction about to run, at
+ * its first byte. A read or write with no instruction of its own (the
+ * stack pushes of an interrupt accepted between instructions) is
+ * reported with the previous instruction's address, as the Gambatte
+ * core's are. A write to ROM the processor attempts is reported like any
+ * other; it changes nothing, as it always did. */
+
+/* The trace buffer: NUL-terminated lines the engine drains once a frame.
+ * A frame here is at most about 17,500 instructions (69,888 T-states at
+ * 4 a NOP) and a line is under 128 bytes, so 8 MiB holds several frames
+ * undrained; on overflow lines stop and the flag is left set. */
+#define CHIMERA_TRACE_BYTES (8 << 20)
+ECL_INVISIBLE static char g_trace[CHIMERA_TRACE_BYTES];
+ECL_INVISIBLE static int g_traceUsed, g_traceLines, g_traceOverflow, g_traceEnabled;
+
+/* What is watched: kinds 0 exec, 1 read, 2 write; up to 64 addresses a
+ * kind (a full table refuses, it never silently drops a watch), or every
+ * address of the bus. */
+#define CHIMERA_WATCH_KINDS 3
+#define CHIMERA_WATCH_MAX 64
+ECL_INVISIBLE static uint64_t g_memCallback;
+ECL_INVISIBLE static uint64_t g_memPc;
+ECL_INVISIBLE static uint16_t g_watchAddr[CHIMERA_WATCH_KINDS][CHIMERA_WATCH_MAX];
+ECL_INVISIBLE static uint8_t g_watchCount[CHIMERA_WATCH_KINDS];
+ECL_INVISIBLE static uint8_t g_watchAny[CHIMERA_WATCH_KINDS];
+
+typedef uintptr_t (*chimera_mem_call)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+static int chimera_watch_present(int kind)
+{
+	return g_watchAny[kind] || g_watchCount[kind] > 0;
+}
+static int chimera_watched(int kind, uint64_t address)
+{
+	if (g_watchAny[kind])
+		return 1;
+	for (int i = 0; i < g_watchCount[kind]; i++)
+		if (g_watchAddr[kind][i] == address)
+			return 1;
+	return 0;
+}
+/* One call to whoever watches: kind, scope 0 (the System Bus), the
+ * access's address, value and size (1: a byte; an instruction's first
+ * byte). For a read or a write the value goes in a slot the caller may
+ * rewrite, and what comes back in it is what the processor then reads or
+ * writes; the call's own answer says nothing either way (the engine
+ * writes a replacement into the slot before returning). */
+static uint64_t chimera_mem_hit(int kind, uint64_t address, uint64_t value, int replaceable)
+{
+	uint64_t now = value;
+	if (g_memCallback)
+		((chimera_mem_call)g_memCallback)(kind, 0, address, value, 1,
+			replaceable ? (uintptr_t)&now : 0);
+	return now;
+}
+
+static void chimera_trace_clear(void)
+{
+	g_traceUsed = g_traceLines = g_traceOverflow = 0;
+	g_trace[0] = '\0';
+}
+
+/* One trace line for the instruction at pc, made before it runs: its
+ * address, its bytes and Fuse's own disassembly of it on the left of a
+ * tab, the registers on the right. Reading the bytes and disassembling
+ * go through readbyte_internal, so making a line touches neither the
+ * machine nor its timing. */
+static void chimera_trace_line(libspectrum_word pc)
+{
+	char text[64], ops[32], line[256];
+	size_t length = 1;
+	int o = 0;
+	debugger_disassemble(text, sizeof text, &length, pc);
+	if (length < 1)
+		length = 1;
+	if (length > 8)
+		length = 8;
+	for (size_t i = 0; i < length; i++)
+		o += snprintf(ops + o, sizeof ops - (size_t)o, "%s%02X", i ? " " : "",
+			readbyte_internal((libspectrum_word)(pc + i)));
+	const int n = snprintf(line, sizeof line,
+		"PC:%04X OP:%s %s\tAF:%04X BC:%04X DE:%04X HL:%04X IX:%04X IY:%04X SP:%04X",
+		pc, ops, text, z80.af.w, z80.bc.w, z80.de.w, z80.hl.w, z80.ix.w, z80.iy.w, z80.sp.w);
+	if (n < 0 || n >= (int)sizeof line)
+		return;
+	if (g_traceUsed + n + 1 > CHIMERA_TRACE_BYTES) {
+		g_traceOverflow = 1;
+		return;
+	}
+	memcpy(g_trace + g_traceUsed, line, (size_t)n);
+	g_traceUsed += n;
+	g_trace[g_traceUsed++] = '\0';
+	g_traceLines++;
+}
+
+/* Patch 0003's calls. The wanted checks run per instruction and per
+ * access, so they are one plain test each: tracing on, or any watch at
+ * all (which is also what keeps g_memPc current for a read or write
+ * watch when no exec watch asks). */
+int chimera_trace_wanted(void)
+{
+	return g_traceEnabled || chimera_watch_present(0) || chimera_watch_present(1) || chimera_watch_present(2);
+}
+void chimera_trace_instruction(libspectrum_word pc)
+{
+	g_memPc = pc;
+	if (chimera_watch_present(0) && chimera_watched(0, pc))
+		chimera_mem_hit(0, pc, 0, 0);
+	if (g_traceEnabled)
+		chimera_trace_line(pc);
+}
+int chimera_read_watched(void)
+{
+	return g_memCallback && chimera_watch_present(1);
+}
+libspectrum_byte chimera_trace_read(libspectrum_word address, libspectrum_byte value)
+{
+	if (!chimera_watched(1, address))
+		return value;
+	return (libspectrum_byte)chimera_mem_hit(1, address, value, 1);
+}
+int chimera_write_watched(void)
+{
+	return g_memCallback && chimera_watch_present(2);
+}
+libspectrum_byte chimera_trace_write(libspectrum_word address, libspectrum_byte value)
+{
+	if (!chimera_watched(2, address))
+		return value;
+	return (libspectrum_byte)chimera_mem_hit(2, address, value, 1);
+}
+
+/* The trace exports: the engine drains the buffer once a frame and
+ * tells the core again after every load whether to trace. Turning
+ * tracing off clears what is in the buffer, as keeping it would only
+ * hand the next drain lines traced before the ask. */
+ECL_EXPORT void TraceSetEnabled(int32_t on)
+{
+	g_traceEnabled = on ? 1 : 0;
+	if (!on)
+		chimera_trace_clear();
+}
+ECL_EXPORT int32_t TraceGetLineCount(void) { return g_traceLines; }
+ECL_EXPORT int32_t TraceGetUsedBytes(void) { return g_traceUsed; }
+ECL_EXPORT const char *TraceGetBuffer(void) { return g_trace; }
+ECL_EXPORT void TraceClear(void) { chimera_trace_clear(); }
+ECL_EXPORT int32_t TraceGetOverflow(void) { return g_traceOverflow; }
+ECL_EXPORT const char *TraceGetHeader(void)
+{
+	return "Z80: PC, opcode bytes, instruction | AF, BC, DE, HL, IX, IY, SP";
+}
+
+/* The memory callback exports. The scopes are asked before Init, so
+ * they are a constant; SetMemoryCallback likewise lands before Init and
+ * is only stored. A watch is on a bus address (0 to FFFF) or every
+ * address (UINT64_MAX); there is one scope, 0. */
+ECL_EXPORT const char *GetMemoryCallbackScopes(void) { return "System Bus"; }
+ECL_EXPORT void SetMemoryCallback(uint64_t fn) { g_memCallback = fn; }
+ECL_EXPORT int32_t AddMemoryWatch(int32_t kind, int32_t scope, uint64_t address)
+{
+	if (kind < 0 || kind >= CHIMERA_WATCH_KINDS || scope != 0)
+		return 0;
+	if (address == UINT64_MAX) {
+		g_watchAny[kind] = 1;
+		return 1;
+	}
+	if (address > 0xFFFF)
+		return 0;
+	for (int i = 0; i < g_watchCount[kind]; i++)
+		if (g_watchAddr[kind][i] == address)
+			return 1;
+	if (g_watchCount[kind] >= CHIMERA_WATCH_MAX)
+		return 0;
+	g_watchAddr[kind][g_watchCount[kind]++] = (uint16_t)address;
+	return 1;
+}
+ECL_EXPORT void RemoveMemoryWatch(int32_t kind, int32_t scope, uint64_t address)
+{
+	if (kind < 0 || kind >= CHIMERA_WATCH_KINDS || scope != 0)
+		return;
+	if (address == UINT64_MAX) {
+		g_watchAny[kind] = 0;
+		return;
+	}
+	for (int i = 0; i < g_watchCount[kind]; i++) {
+		if (g_watchAddr[kind][i] == address) {
+			g_watchAddr[kind][i] = g_watchAddr[kind][--g_watchCount[kind]];
+			break;
+		}
+	}
+}
+/* A read's byte and a write's byte may be replaced; an instruction may not */
+ECL_EXPORT int32_t GetMemoryCallbackReplaceable(void) { return (1 << 1) | (1 << 2); }
+/* The address of the instruction making the access being reported,
+ * set at each instruction boundary above */
+ECL_EXPORT const uint64_t *GetMemoryCallbackPc(void) { return &g_memPc; }
+
+/* The registers, for the debugger's register box and the trace tools:
+ * the eight 8-bit registers and their shadows, the index and alternate
+ * pairs' other halves, SP and PC, and I and R. Writing them is Fuse's
+ * debugger's own doing (z80_debugger_variables.c): a half takes the low
+ * byte, a pair the low word, R its low seven bits and its high bit.
+ * There is no executed-cycles export: Fuse's tstates count from the
+ * last interrupt, not from power-on, so no honest total is at hand. */
+#define CHIMERA_REG_COUNT 22
+static const char *const kRegNames[CHIMERA_REG_COUNT] = {
+	"A", "F", "B", "C", "D", "E", "H", "L",
+	"A'", "F'", "B'", "C'", "D'", "E'", "H'", "L'",
+	"IX", "IY", "SP", "PC", "I", "R",
+};
+static const uint8_t kRegBits[CHIMERA_REG_COUNT] = {
+	8, 8, 8, 8, 8, 8, 8, 8,
+	8, 8, 8, 8, 8, 8, 8, 8,
+	16, 16, 16, 16, 8, 8,
+};
+ECL_EXPORT int32_t GetRegisterCount(void) { return g_inited ? CHIMERA_REG_COUNT : 0; }
+ECL_EXPORT const char *GetRegisterName(int32_t i)
+{
+	return i >= 0 && i < CHIMERA_REG_COUNT ? kRegNames[i] : "";
+}
+ECL_EXPORT int32_t GetRegisterBits(int32_t i)
+{
+	return i >= 0 && i < CHIMERA_REG_COUNT ? kRegBits[i] : 0;
+}
+ECL_EXPORT int64_t GetRegisterValue(int32_t i)
+{
+	switch (i) {
+	case 0: return z80.af.b.h;
+	case 1: return z80.af.b.l;
+	case 2: return z80.bc.b.h;
+	case 3: return z80.bc.b.l;
+	case 4: return z80.de.b.h;
+	case 5: return z80.de.b.l;
+	case 6: return z80.hl.b.h;
+	case 7: return z80.hl.b.l;
+	case 8: return z80.af_.b.h;
+	case 9: return z80.af_.b.l;
+	case 10: return z80.bc_.b.h;
+	case 11: return z80.bc_.b.l;
+	case 12: return z80.de_.b.h;
+	case 13: return z80.de_.b.l;
+	case 14: return z80.hl_.b.h;
+	case 15: return z80.hl_.b.l;
+	case 16: return z80.ix.w;
+	case 17: return z80.iy.w;
+	case 18: return z80.sp.w;
+	case 19: return z80.pc.w;
+	case 20: return z80.i;
+	case 21: return (z80.r7 & 0x80) | (z80.r & 0x7f);
+	default: return 0;
+	}
+}
+/* Called as a void function; the engine decides from its presence that
+ * registers can be written at all */
+ECL_EXPORT void SetRegisterValue(int32_t i, int64_t value)
+{
+	switch (i) {
+	case 0: z80.af.b.h = (libspectrum_byte)value; break;
+	case 1: z80.af.b.l = (libspectrum_byte)value; break;
+	case 2: z80.bc.b.h = (libspectrum_byte)value; break;
+	case 3: z80.bc.b.l = (libspectrum_byte)value; break;
+	case 4: z80.de.b.h = (libspectrum_byte)value; break;
+	case 5: z80.de.b.l = (libspectrum_byte)value; break;
+	case 6: z80.hl.b.h = (libspectrum_byte)value; break;
+	case 7: z80.hl.b.l = (libspectrum_byte)value; break;
+	case 8: z80.af_.b.h = (libspectrum_byte)value; break;
+	case 9: z80.af_.b.l = (libspectrum_byte)value; break;
+	case 10: z80.bc_.b.h = (libspectrum_byte)value; break;
+	case 11: z80.bc_.b.l = (libspectrum_byte)value; break;
+	case 12: z80.de_.b.h = (libspectrum_byte)value; break;
+	case 13: z80.de_.b.l = (libspectrum_byte)value; break;
+	case 14: z80.hl_.b.h = (libspectrum_byte)value; break;
+	case 15: z80.hl_.b.l = (libspectrum_byte)value; break;
+	case 16: z80.ix.w = (libspectrum_word)value; break;
+	case 17: z80.iy.w = (libspectrum_word)value; break;
+	case 18: z80.sp.w = (libspectrum_word)value; break;
+	case 19: z80.pc.w = (libspectrum_word)value; break;
+	case 20: z80.i = (libspectrum_byte)value; break;
+	case 21: z80.r = (libspectrum_word)value; z80.r7 = (libspectrum_byte)value; break;
+	default: break;
+	}
+}
+ECL_EXPORT const char *GetRegisterRoles(void) { return "pc PC\nsp SP\nflags F\n"; }
 
 /* For the tests: Fuse's own unit tests, run on the machine as it stands
  * (they switch through every machine, so they need every ROM, and they

@@ -69,6 +69,14 @@ RAM Watch and RAM Search see the machine's memory two ways: "System Bus" is
 the 64 KiB the processor sees, at the addresses a game uses; "RAM" is every
 page of memory the machine has.
 
+For debugging a program there is a CPU trace (one line an instruction:
+where it ran, its bytes and what it is, with the registers beside it),
+the Z80's registers in the debugger's register box (PC, SP and the flags
+by those names), and memory watches on the System Bus: watch an address
+for the instructions that run there, the reads and the writes, and a
+watch says which instruction made each access. That is the MCP server's
+`trace_cpu` and `trace_memory`.
+
 ## Building and testing
 
 [docs/BUILDING.md](docs/BUILDING.md) has every step. [docs/PLAN.md](docs/PLAN.md)

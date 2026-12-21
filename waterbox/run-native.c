@@ -33,6 +33,25 @@ uint32_t GetTstates(void);
 int DebugTapePlaying(void);
 int DebugRunUnitTests(void);
 int DebugWriteSnapshot(const char *);
+void TraceSetEnabled(int32_t);
+int32_t TraceGetLineCount(void);
+const char *TraceGetBuffer(void);
+int32_t TraceGetUsedBytes(void);
+void TraceClear(void);
+int32_t TraceGetOverflow(void);
+const char *TraceGetHeader(void);
+const char *GetRegisterRoles(void);
+int32_t GetRegisterCount(void);
+const char *GetRegisterName(int32_t);
+int32_t GetRegisterBits(int32_t);
+int64_t GetRegisterValue(int32_t);
+void SetRegisterValue(int32_t, int64_t);
+const char *GetMemoryCallbackScopes(void);
+void SetMemoryCallback(uint64_t);
+int32_t AddMemoryWatch(int32_t, int32_t, uint64_t);
+void RemoveMemoryWatch(int32_t, int32_t, uint64_t);
+int32_t GetMemoryCallbackReplaceable(void);
+const uint64_t *GetMemoryCallbackPc(void);
 
 static int write_file(const char *name, const char *text)
 {
@@ -83,7 +102,7 @@ int main(int argc, char **argv)
 	struct harness_opts o;
 	if (!harness_parse(argc, argv, 3, &o))
 		return 2;
-	static char program[PATH_MAX], ppm[PATH_MAX], ram[PATH_MAX], roms[PATH_MAX], snap[PATH_MAX], fixtures[PATH_MAX];
+	static char program[PATH_MAX], ppm[PATH_MAX], ram[PATH_MAX], roms[PATH_MAX], snap[PATH_MAX], fixtures[PATH_MAX], trace[PATH_MAX];
 	const int none = !strcmp(argv[1], "-");
 	if (!none && !realpath(argv[1], program)) {
 		fprintf(stderr, "run-native: no such program: %s\n", argv[1]);
@@ -100,6 +119,7 @@ int main(int argc, char **argv)
 	o.ppm = absolute(o.ppm, ppm);
 	o.dump_ram = absolute(o.dump_ram, ram);
 	o.write_snapshot = absolute(o.write_snapshot, snap);
+	o.trace_out = absolute(o.trace_out, trace);
 	/* The core opens "rom.name", "settings", the program and the ROMs where
 	 * it is started, as it finds them mounted in the sandbox: the directory
 	 * is this run's own, and each file is copied into it under its bare
@@ -153,6 +173,10 @@ int main(int argc, char **argv)
 		Init, GetLoadError, FrameAdvance, InputWasRead, GetAudio, GetAudioSampleCount, GetVideoBgra, GetVideoWidth,
 		GetVideoHeight, GetVsyncNumerator, GetMemoryDomainPtr, GetMemoryDomainSize, GetVsyncDenominator, DebugMachine,
 		GetTstates, DebugTapePlaying, DebugRunUnitTests, DebugWriteSnapshot, NULL, NULL, NULL,
+		TraceSetEnabled, TraceGetLineCount, TraceGetBuffer, TraceGetUsedBytes, TraceClear, TraceGetOverflow,
+		TraceGetHeader, GetRegisterRoles, GetRegisterCount, GetRegisterName, GetRegisterBits, GetRegisterValue,
+		SetRegisterValue, GetMemoryCallbackScopes, SetMemoryCallback, AddMemoryWatch, RemoveMemoryWatch,
+		GetMemoryCallbackReplaceable, NULL, GetMemoryCallbackPc,
 	};
 	const int result = harness_run(&core, &o);
 	fflush(stdout);

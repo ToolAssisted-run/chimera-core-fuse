@@ -1,4 +1,4 @@
-# AGENTS.md - ZX Spectrum core (Fuse) for Chimera
+# AGENTS.md - ZX Spectrum core (Fuse, with trace tooling) for Chimera
 
 This repository builds Fuse (https://fuse-emulator.sourceforge.net/), the
 Free Unix Spectrum Emulator, written in C, as a core for Chimera
@@ -25,7 +25,10 @@ design log, with what was decided, why, and what was measured.
   `waterbox/gen-sources.sh` - writes, into the build directory, the sources
   upstream's make writes (with Perl, flex and bison).
 - `waterbox/cinterface.c` - the core: the functions Chimera's engine calls.
-  The same file is compiled for the sandbox and for the host.
+  The same file is compiled for the sandbox and for the host. Its
+  debugger tooling (trace buffer, watch table, registers; invisible
+  memory, in no savestate) feeds the MCP server's `trace_memory` and
+  `trace_cpu`, the Trace Logger and the Registers panel.
 - `waterbox/chimera_ui.c`, `chimera_sound.c`, `chimera_compat.c` - the core's
   own display, sound card and platform layer under Fuse. `chimera_glue.h` is
   what they share with `cinterface.c`.
@@ -79,7 +82,12 @@ you do not have the ROMs or the game, say so in your report.
 - **Patch as little as possible.** Fuse is told what to do by its own
   command line (`cinterface.c` writes one), its platform functions are
   replaced by linking the core's own, and single functions are renamed or
-  wrapped by the build (`meson.build`). Two patches were needed so far.
+  wrapped by the build (`meson.build`). Three patches were needed so
+  far. The third (0003) is the trace and watch hooks: one call at each
+  instruction boundary in `z80/z80_ops.c` and one in
+  `readbyte`/`writebyte` in `memory_pages.c`, answered by
+  `waterbox/cinterface.c` (the trace buffer, watch table and registers
+  beside its memory exports, all in invisible memory).
 - **The native run is the reference.** `run-native` and `run-wbx` must print
   the same lines for the same input. A change that makes them differ is
   wrong even when both look right.

@@ -102,6 +102,66 @@ static uintptr_t proc(const char *name)
 	return r.data;
 }
 
+/* an export a core may not have; 0 when it has not */
+static uintptr_t opt_proc(const char *name)
+{
+	mb_return r;
+	wbx_get_proc_addr(g_host, name, &r);
+	return r.error_message[0] || !r.data ? 0 : r.data;
+}
+
+/* the debugger tooling, resolved optionally */
+typedef void (*trace_set_fn)(int32_t);
+typedef int32_t (*i32fn)(void);
+typedef uintptr_t (*ptrfn)(void);
+typedef uintptr_t (*ptrfn_i)(int32_t);
+typedef int32_t (*intfn_i)(int32_t);
+typedef int64_t (*i64fn_i)(int32_t);
+typedef void (*regsetfn)(int32_t, int64_t);
+typedef void (*memsetfn)(uint64_t);
+typedef int32_t (*memaddfn)(int32_t, int32_t, uint64_t);
+typedef void (*memremfn)(int32_t, int32_t, uint64_t);
+static trace_set_fn g_TraceSetEnabled;
+static i32fn g_TraceLines, g_TraceUsed, g_TraceOverflow, g_RegCount, g_MemReplaceable;
+static ptrfn g_TraceBuffer, g_TraceHeader, g_RegRoles, g_MemScopes, g_MemPc;
+static void (*g_TraceClear)(void);
+static ptrfn_i g_RegName;
+static intfn_i g_RegBits;
+static i64fn_i g_RegValue;
+static regsetfn g_RegSet;
+static memsetfn g_MemSet;
+static memaddfn g_MemAdd;
+static memremfn g_MemRemove;
+static void core_trace_set_enabled(int32_t on) { g_TraceSetEnabled(on); }
+static int32_t core_trace_lines(void) { return g_TraceLines(); }
+static const char *core_trace_buffer(void) { return (const char *)(uintptr_t)g_TraceBuffer(); }
+static int32_t core_trace_used(void) { return g_TraceUsed(); }
+static void core_trace_clear(void) { g_TraceClear(); }
+static int32_t core_trace_overflow(void) { return g_TraceOverflow(); }
+static const char *core_trace_header(void) { return (const char *)(uintptr_t)g_TraceHeader(); }
+static const char *core_reg_roles(void) { return (const char *)(uintptr_t)g_RegRoles(); }
+static int32_t core_reg_count(void) { return g_RegCount(); }
+static const char *core_reg_name(int32_t i) { return (const char *)(uintptr_t)g_RegName(i); }
+static int32_t core_reg_bits(int32_t i) { return g_RegBits(i); }
+static int64_t core_reg_value(int32_t i) { return g_RegValue(i); }
+static void core_reg_set(int32_t i, int64_t v) { g_RegSet(i, v); }
+static const char *core_memcb_scopes(void) { return (const char *)(uintptr_t)g_MemScopes(); }
+static void core_memcb_set(uint64_t fn) { g_MemSet(fn); }
+static int32_t core_memcb_add(int32_t kind, int32_t scope, uint64_t address) { return g_MemAdd(kind, scope, address); }
+static void core_memcb_remove(int32_t kind, int32_t scope, uint64_t address) { g_MemRemove(kind, scope, address); }
+static int32_t core_memcb_replaceable(void) { return g_MemReplaceable(); }
+static const uint64_t *core_memcb_pc(void) { return (const uint64_t *)(uintptr_t)g_MemPc(); }
+
+/* the memory callbacks: the guest calls slot 4 (as the engine hands it
+ * over), which lands in this host function and counts the hit */
+static uint64_t g_memcbAddr;
+static uintptr_t MB_GUEST_ABI wbx_memcb_dispatch(uintptr_t kind, uintptr_t scope, uintptr_t address,
+                                                uintptr_t value, uintptr_t size, uintptr_t replacement)
+{
+	return harness_memcb_dispatch(kind, scope, address, value, size, replacement);
+}
+static uint64_t core_memcb_addr(void) { return g_memcbAddr; }
+
 /* text mounted as a file; the buffers live as long as the process */
 static membuf g_texts[4];
 static int g_ntexts;
@@ -191,6 +251,37 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	/* the guest-callable address of the memory callback slot (4, as the
+	 * engine uses it), for the harness's watch dispatch */
+	{
+		mb_return cr;
+		wbx_get_callback_addr(g_host, wbx_memcb_dispatch, 4, &cr);
+		g_memcbAddr = cr.error_message[0] ? 0 : cr.data;
+		if (!g_memcbAddr && (o.memacts || o.memreplaces || o.memcb_scopes)) {
+			fprintf(stderr, "run-wbx: the sandbox would not take the memory callback\n");
+			return 2;
+		}
+	}
+	g_TraceSetEnabled = (trace_set_fn)(uintptr_t)opt_proc("TraceSetEnabled");
+	g_TraceLines = (i32fn)(uintptr_t)opt_proc("TraceGetLineCount");
+	g_TraceBuffer = (ptrfn)(uintptr_t)opt_proc("TraceGetBuffer");
+	g_TraceUsed = (i32fn)(uintptr_t)opt_proc("TraceGetUsedBytes");
+	g_TraceClear = (void (*)(void))(uintptr_t)opt_proc("TraceClear");
+	g_TraceOverflow = (i32fn)(uintptr_t)opt_proc("TraceGetOverflow");
+	g_TraceHeader = (ptrfn)(uintptr_t)opt_proc("TraceGetHeader");
+	g_RegRoles = (ptrfn)(uintptr_t)opt_proc("GetRegisterRoles");
+	g_RegCount = (i32fn)(uintptr_t)opt_proc("GetRegisterCount");
+	g_RegName = (ptrfn_i)(uintptr_t)opt_proc("GetRegisterName");
+	g_RegBits = (intfn_i)(uintptr_t)opt_proc("GetRegisterBits");
+	g_RegValue = (i64fn_i)(uintptr_t)opt_proc("GetRegisterValue");
+	g_RegSet = (regsetfn)(uintptr_t)opt_proc("SetRegisterValue");
+	g_MemScopes = (ptrfn)(uintptr_t)opt_proc("GetMemoryCallbackScopes");
+	g_MemSet = (memsetfn)(uintptr_t)opt_proc("SetMemoryCallback");
+	g_MemAdd = (memaddfn)(uintptr_t)opt_proc("AddMemoryWatch");
+	g_MemRemove = (memremfn)(uintptr_t)opt_proc("RemoveMemoryWatch");
+	g_MemReplaceable = (i32fn)(uintptr_t)opt_proc("GetMemoryCallbackReplaceable");
+	g_MemPc = (ptrfn)(uintptr_t)opt_proc("GetMemoryCallbackPc");
+
 	/* on Linux the guest's calling convention is the host's: the exports are
 	 * called as plain functions */
 	const struct harness_core core = {
@@ -212,6 +303,26 @@ int main(int argc, char **argv)
 		(int (*)(void))proc("DebugTapePlaying"),
 		NULL, NULL,
 		do_seal, do_save, do_load,
+		g_TraceSetEnabled ? core_trace_set_enabled : NULL,
+		g_TraceLines ? core_trace_lines : NULL,
+		g_TraceBuffer ? core_trace_buffer : NULL,
+		g_TraceUsed ? core_trace_used : NULL,
+		g_TraceClear ? core_trace_clear : NULL,
+		g_TraceOverflow ? core_trace_overflow : NULL,
+		g_TraceHeader ? core_trace_header : NULL,
+		g_RegRoles ? core_reg_roles : NULL,
+		g_RegCount ? core_reg_count : NULL,
+		g_RegName ? core_reg_name : NULL,
+		g_RegBits ? core_reg_bits : NULL,
+		g_RegValue ? core_reg_value : NULL,
+		g_RegSet ? core_reg_set : NULL,
+		g_MemScopes ? core_memcb_scopes : NULL,
+		g_MemSet ? core_memcb_set : NULL,
+		g_MemAdd ? core_memcb_add : NULL,
+		g_MemRemove ? core_memcb_remove : NULL,
+		g_MemReplaceable ? core_memcb_replaceable : NULL,
+		g_memcbAddr ? core_memcb_addr : NULL,
+		g_MemPc ? core_memcb_pc : NULL,
 	};
 	const int result = harness_run(&core, &o);
 	fflush(stdout);

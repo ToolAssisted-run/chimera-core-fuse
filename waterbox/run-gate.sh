@@ -167,11 +167,11 @@ for line in $(printf '%s\n' "$machines" | grep '|' | tr ' ' '^'); do
 		missing="$missing $m_name"
 		continue
 	fi
-	with=""; needs_roms "$m_name" && with="--roms $roms"
-	# shellcheck disable=SC2086
-	nat "n-$m_name" - $with --set "machine=$m_set" --frames "$frames" --every 60 --exercise
-	# shellcheck disable=SC2086
-	box "s-$m_name" - $with --set "machine=$m_set" --frames "$frames" --every 60 --exercise
+	# the ROMs' folder as its own arguments, quoted: it may hold a space
+	# in its path, which a word-split "--roms $roms" would break on
+	if needs_roms "$m_name"; then set -- --roms "$roms"; else set --; fi
+	nat "n-$m_name" - "$@" --set "machine=$m_set" --frames "$frames" --every 60 --exercise
+	box "s-$m_name" - "$@" --set "machine=$m_set" --frames "$frames" --every 60 --exercise
 	ran="$ran $m_name"
 	if ! [ -s "$work/n-$m_name.out" ] || ! cmp -s "$work/n-$m_name.out" "$work/s-$m_name.out"; then
 		bad="$bad $m_name(native and sandbox differ: $(last "$work/s-$m_name.out" | cut -c1-70) $(tail -1 "$work/s-$m_name.err" | cut -c1-90))"
@@ -196,10 +196,12 @@ fi
 # is the run that was never stopped. For every machine that ran above.
 bad=""
 for m_name in $ran; do
-	with=""; needs_roms "$m_name" && with="--roms $roms"
-	# shellcheck disable=SC2086
-	box "r-$m_name" - $with --set "machine=$m_name" --frames "$frames" --every 60 --exercise --rerecord
-	cmp -s "$work/s-$m_name.out" "$work/r-$m_name.out" || bad="$bad $m_name($(last "$work/r-$m_name.out" | cut -c1-70) $(tail -1 "$work/r-$m_name.err" | cut -c1-90))"
+	if needs_roms "$m_name"; then set -- --roms "$roms"; else set --; fi
+	box "r-$m_name" - "$@" --set "machine=$m_name" --frames "$frames" --every 60 --exercise --rerecord
+	# an empty output would compare equal to the machines leg's: say so here too
+	if ! [ -s "$work/r-$m_name.out" ] || ! cmp -s "$work/s-$m_name.out" "$work/r-$m_name.out"; then
+		bad="$bad $m_name($(last "$work/r-$m_name.out" | cut -c1-70) $(tail -1 "$work/r-$m_name.err" | cut -c1-90))"
+	fi
 done
 if [ -z "$bad" ]; then
 	report "state:every-frame" PASS "$count machines: a state saved and loaded before each of $frames frames changes nothing$without"
@@ -381,6 +383,169 @@ if grep -q "^end frame=400 " "$work/b-48.out" && cmp -s "$work/b-48.out" "$work/
 	report "roms:built-in" PASS "the $built ROM files of twelve machines are built into the core from Fuse's own, and a file of the same name lying beside the machine does not replace one"
 else
 	report "roms:built-in" FAIL "48K [$(last "$work/b-48.out" | cut -c1-50)] with another 48.rom beside it [$(last "$work/b-48odd.out" | cut -c1-50)]; $built of 18 files in Fuse's roms/"
+fi
+
+# The trace, the registers and the memory watches: what a person (or the
+# MCP server's trace_cpu and trace_memory) debugging a program is given.
+# The harness drains the trace as the engine does, once a frame; the
+# watches are the memory callback exports, with the harness counting hits
+# through miniBox's callback slot 4 in the sandbox and directly natively.
+# Every run here is made twice, native and sandbox, and the outputs and
+# the trace files must be the same; the checks against what the values
+# should be (a line's shape, the interrupt handler's first instruction,
+# a replaced write changing the screen) are what a wrong-but-equal pair
+# of builds would still fail.
+tab="$(printf '\t')"
+vhash() { grep "^end " "$work/$1.out" | tail -1 | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+se450="--set machine=se --frames 450"
+
+# trace:available - the seven trace exports, the registers with their
+# roles and the watch scopes all answer; with tracing never switched on
+# the buffer stays empty.
+nat t-avail-n "$tape" --set machine=se --frames 60 --trace-out "$work/t-avail-n.txt" --trace-from 999 --dump-registers --memcb-scopes
+box t-avail-s "$tape" --set machine=se --frames 60 --trace-out "$work/t-avail-s.txt" --trace-from 999 --dump-registers --memcb-scopes
+why=""
+cmp -s "$work/t-avail-n.out" "$work/t-avail-s.out" || why="$why native and sandbox differ;"
+[ ! -s "$work/t-avail-n.txt" ] && [ ! -s "$work/t-avail-s.txt" ] || why="$why a trace was written with tracing off;"
+cmp -s "$work/t-avail-n.txt" "$work/t-avail-s.txt" || why="$why the trace files differ;"
+grep -q "^trace-header Z80: PC, opcode bytes, instruction" "$work/t-avail-n.out" || why="$why no trace header;"
+grep -q "^trace lines 0 overflow 0$" "$work/t-avail-n.out" || why="$why the buffer was not empty with tracing off;"
+grep -q "^memcb-scope 0 System Bus$" "$work/t-avail-n.out" || why="$why no System Bus scope;"
+grep -q "^memcb-replaceable 6$" "$work/t-avail-n.out" || why="$why reads and writes are not replaceable;"
+grep -q "^registers 22$" "$work/t-avail-n.out" || why="$why not 22 registers;"
+grep -q "^register-role pc PC$" "$work/t-avail-n.out" || why="$why no pc role;"
+grep -q "^register-role sp SP$" "$work/t-avail-n.out" || why="$why no sp role;"
+grep -q "^register-role flags F$" "$work/t-avail-n.out" || why="$why no flags role;"
+if [ -z "$why" ]; then
+	report "trace:available" PASS "the trace header, 22 registers with pc/sp/flags roles and the System Bus scope (reads and writes replaceable) all answer, the same natively and in the sandbox, and nothing is traced while tracing is off"
+else
+	report "trace:available" FAIL "$why"
+fi
+
+# trace:lines - two frames of the tape's program traced: every line is
+# PC, opcode bytes and Fuse's disassembly, then the register state; the
+# frame starts in the interrupt handler at 0038 with PUSH AF; native and
+# sandbox write the same file.
+nat t-lines-n "$tape" $se450 --trace-out "$work/t-lines-n.txt" --trace-from 400 --trace-frames 2
+box t-lines-s "$tape" $se450 --trace-out "$work/t-lines-s.txt" --trace-from 400 --trace-frames 2
+lines_n="$(wc -l < "$work/t-lines-n.txt")"
+odd="$(grep -cvE "^PC:[0-9A-F]{4} OP:[0-9A-F]{2}( [0-9A-F]{2}){0,7} .*${tab}AF:[0-9A-F]{4} BC:[0-9A-F]{4} DE:[0-9A-F]{4} HL:[0-9A-F]{4} IX:[0-9A-F]{4} IY:[0-9A-F]{4} SP:[0-9A-F]{4}$" "$work/t-lines-n.txt")"
+why=""
+cmp -s "$work/t-lines-n.out" "$work/t-lines-s.out" || why="$why native and sandbox differ;"
+cmp -s "$work/t-lines-n.txt" "$work/t-lines-s.txt" || why="$why the trace files differ;"
+[ "$lines_n" -ge 1000 ] || why="$why only $lines_n traced lines in 2 frames;"
+[ "$odd" = 0 ] || why="$why $odd lines are not PC, opcode, instruction, registers;"
+head -1 "$work/t-lines-n.txt" | grep -q "^PC:0038 OP:F5 PUSH AF" || why="$why the first traced instruction is not the interrupt handler's PUSH AF [$(head -1 "$work/t-lines-n.txt")] ;"
+if [ -z "$why" ]; then
+	report "trace:lines" PASS "2 frames of the tape's program on the SE trace $lines_n instructions, every line PC, bytes and instruction on the left and the registers on the right, starting at the interrupt handler's PUSH AF at 0038; native and sandbox write the same file"
+else
+	report "trace:lines" FAIL "$why"
+fi
+
+# trace:determinism - tracing 30 frames of the program changes nothing
+# the machine ends with.
+nat t-det-plain "$tape" --set machine=se --frames 530
+nat t-det-n "$tape" --set machine=se --frames 530 --trace-out "$work/t-det-n.txt" --trace-from 500 --trace-frames 30
+box t-det-s "$tape" --set machine=se --frames 530 --trace-out "$work/t-det-s.txt" --trace-from 500 --trace-frames 30
+why=""
+cmp -s "$work/t-det-n.out" "$work/t-det-s.out" || why="$why native and sandbox differ;"
+cmp -s "$work/t-det-n.txt" "$work/t-det-s.txt" || why="$why the trace files differ;"
+[ "$(grep '^end ' "$work/t-det-plain.out")" = "$(grep '^end ' "$work/t-det-n.out")" ] || why="$why the traced run ends elsewhere [$(grep '^end ' "$work/t-det-n.out" | cut -c1-70)];"
+if [ -z "$why" ]; then
+	report "trace:determinism" PASS "30 frames traced of the tape's program: the machine ends where the untraced run ends, and native and sandbox trace the same lines"
+else
+	report "trace:determinism" FAIL "$why"
+fi
+
+# trace:overflow - tracing held without a drain for 20 frames fills the
+# core's 8 MiB buffer: the overflow flag says so, what fit is still
+# drained, and nothing crashes.
+nat t-over-n "$tape" --set machine=se --frames 420 --trace-out "$work/t-over-n.txt" --trace-from 400 --trace-hold
+box t-over-s "$tape" --set machine=se --frames 420 --trace-out "$work/t-over-s.txt" --trace-from 400 --trace-hold
+why=""
+cmp -s "$work/t-over-n.out" "$work/t-over-s.out" || why="$why native and sandbox differ;"
+cmp -s "$work/t-over-n.txt" "$work/t-over-s.txt" || why="$why the trace files differ;"
+grep -q "^trace lines [0-9]* overflow 1$" "$work/t-over-n.out" || why="$why no overflow was reported [$(grep '^trace lines' "$work/t-over-n.out")];"
+grep -q "^end frame=420 " "$work/t-over-n.out" || why="$why the run did not end;"
+if [ -z "$why" ]; then
+	report "trace:overflow" PASS "20 frames traced with no drain fills the 8 MiB buffer: overflow is reported, what fit ($(wc -l < "$work/t-over-n.txt") lines) is drained, and the run ends; the same natively and in the sandbox"
+else
+	report "trace:overflow" FAIL "$why"
+fi
+
+# registers:write - setting PC to 0 while the tape's program runs sends
+# the machine back to the start, where the plain run's PC is not.
+nat r-plain "$tape" $se450 --dump-registers
+nat r-write-n "$tape" $se450 --set-register 19:0:440 --dump-registers
+box r-write-s "$tape" $se450 --set-register 19:0:440 --dump-registers
+why=""
+cmp -s "$work/r-write-n.out" "$work/r-write-s.out" || why="$why native and sandbox differ;"
+grep -q "^set-register 19 0 at frame 440$" "$work/r-write-n.out" || why="$why the register was not set;"
+[ "$(grep '^register 19 ' "$work/r-plain.out")" != "$(grep '^register 19 ' "$work/r-write-n.out")" ] || why="$why PC is where the plain run left it;"
+[ "$(vhash r-plain ramHash)" != "$(vhash r-write-n ramHash)" ] || why="$why the memory is the plain run's;"
+if [ -z "$why" ]; then
+	report "registers:write" PASS "PC set to 0 at frame 440 of the tape's program: the machine starts again (another PC and another memory than the plain run, its screen repainted the same), the same natively and in the sandbox"
+else
+	report "registers:write" FAIL "$why"
+fi
+
+# watch:accesses - a write watch on the screen's first byte (the tape's
+# CLS writes it), exec and read watches over every address for three
+# frames, and a replacement: writes to that byte made 0xFF instead,
+# which changes the screen. The exec watch over the traced frames
+# counts exactly the traced instructions.
+watch_opts="--memwatch write:0:0x4000 --memwatch exec:0:any:400 --memwatch-remove exec:0:any:403 --memwatch read:0:any:400 --memwatch-remove read:0:any:403"
+nat w-acc-n "$tape" $se450 $watch_opts --trace-out "$work/w-acc-n.txt" --trace-from 400 --trace-frames 3
+box w-acc-s "$tape" $se450 $watch_opts --trace-out "$work/w-acc-s.txt" --trace-from 400 --trace-frames 3
+nat w-rep-n "$tape" $se450 --memwatch write:0:0x4000 --memreplace write:0:0x4000:255
+box w-rep-s "$tape" $se450 --memwatch write:0:0x4000 --memreplace write:0:0x4000:255
+writes="$(sed -n 's/^memcb-watch kind=2 .*hits=\([0-9]*\).*/\1/p' "$work/w-acc-n.out")"
+reads="$(sed -n 's/^memcb-watch kind=1 .*hits=\([0-9]*\).*/\1/p' "$work/w-acc-n.out")"
+execs="$(sed -n 's/^memcb-watch kind=0 .*hits=\([0-9]*\).*/\1/p' "$work/w-acc-n.out")"
+tlines="$(sed -n 's/^trace lines \([0-9]*\) .*/\1/p' "$work/w-acc-n.out")"
+why=""
+cmp -s "$work/w-acc-n.out" "$work/w-acc-s.out" || why="$why native and sandbox differ (watches);"
+cmp -s "$work/w-acc-n.txt" "$work/w-acc-s.txt" || why="$why the trace files differ;"
+cmp -s "$work/w-rep-n.out" "$work/w-rep-s.out" || why="$why native and sandbox differ (replacement);"
+[ "${writes:-0}" -ge 1 ] || why="$why the write watch on 4000 never fired;"
+[ "${reads:-0}" -ge 1 ] || why="$why the read watch never fired;"
+[ -n "$execs" ] && [ "$execs" = "$tlines" ] || why="$why exec hits ($execs) are not the traced instructions ($tlines);"
+[ "$(vhash w-acc-n videoHash)" = "$(vhash r-plain videoHash)" ] || why="$why watching changed the picture;"
+[ "$(vhash w-rep-n videoHash)" != "$(vhash r-plain videoHash)" ] || why="$why a replaced write changed nothing;"
+if [ -z "$why" ]; then
+	report "watch:accesses" PASS "a write watch on 4000 fires $writes times as the tape's program paints its screen, reads fire $reads times in 3 frames and instructions $execs times (every traced instruction), watching changes nothing, and writes replaced with 0xFF change the screen; the same natively and in the sandbox"
+else
+	report "watch:accesses" FAIL "$why"
+fi
+
+# watch:full - the watch table holds 64 addresses a kind: the 65th is
+# refused, and removing one makes room for another.
+nat w-full-n "$tape" --set machine=se --frames 5 --memwatch-fill write:0:65:0x8000 --memwatch-remove write:0:0x8000:0 --memwatch write:0:0x9000:0
+box w-full-s "$tape" --set machine=se --frames 5 --memwatch-fill write:0:65:0x8000 --memwatch-remove write:0:0x8000:0 --memwatch write:0:0x9000:0
+why=""
+cmp -s "$work/w-full-n.out" "$work/w-full-s.out" || why="$why native and sandbox differ;"
+[ "$(grep -c '= 0$' "$work/w-full-n.out")" = 1 ] || why="$why not exactly one refusal [$(grep -c '= 0$' "$work/w-full-n.out")];"
+grep -q "^memcb-add 2 0 8040 = 0$" "$work/w-full-n.out" || why="$why the 65th watch (8040) was not the refused one;"
+grep -q "^memcb-add 2 0 9000 = 1$" "$work/w-full-n.out" || why="$why a watch after a removal was refused;"
+if [ -z "$why" ]; then
+	report "watch:full" PASS "64 write watches are taken, the 65th (at 8040) is refused, and after removing one another is taken; the same natively and in the sandbox"
+else
+	report "watch:full" FAIL "$why"
+fi
+
+# watch:load - in the sandbox with a state saved and loaded before
+# every frame, the watch and the tracing keep working across the loads:
+# the same hits, and the same trace file as the run that was never
+# stopped (trace:lines, above).
+box w-load-s "$tape" $se450 --rerecord --memwatch write:0:0x4000 --trace-out "$work/w-load-s.txt" --trace-from 400 --trace-frames 2
+why=""
+cmp -s "$work/w-load-s.txt" "$work/t-lines-s.txt" || why="$why the trace after loads-every-frame differs;"
+[ "$(sed -n 's/^memcb-watch kind=2 .*hits=\([0-9]*\).*/\1/p' "$work/w-load-s.out")" = "$(sed -n 's/^memcb-watch kind=2 .*hits=\([0-9]*\).*/\1/p' "$work/w-acc-s.out")" ] || why="$why the write watch's hits changed across loads;"
+[ "$(vhash w-load-s ramHash)" = "$(vhash w-acc-s ramHash)" ] || why="$why the machine ends elsewhere;"
+if [ -z "$why" ]; then
+	report "watch:load" PASS "with a state saved and loaded before every frame in the sandbox, the write watch fires as often and the trace is the same file as the run that was never stopped"
+else
+	report "watch:load" FAIL "$why"
 fi
 
 # A game, where there is one: this repository has none and may have none.

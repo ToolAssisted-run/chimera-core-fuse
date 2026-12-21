@@ -13,6 +13,7 @@ tree="$root/extern/fuse"
 series='
 0001-chimera-switched-on-by-a-call|fuse.c
 0002-chimera-a-test-that-builds-with-musl|unittests/unittests.c
+0003-chimera-the-cores-trace-and-watch-hooks|memory_pages.c memory_pages.h z80/z80_ops.c
 '
 
 rm -f "$root"/patches/*.patch

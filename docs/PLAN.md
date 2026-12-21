@@ -243,6 +243,115 @@ the Kempston joystick port reads 15 where it should read 0. That is Fuse's
 behaviour, the same natively and in the sandbox; it has not been looked
 into.
 
+## The trace, the watches and the registers (2026-12-11)
+
+For debugging a program from inside Chimera: the MCP server's
+`trace_memory` and `trace_cpu`, the Trace Logger, breakpoints and
+watchpoints, and the CPU Registers panel. The engine side was already
+there; the core now feeds it.
+
+- **Three calls into Fuse, patch 0003.** At each instruction boundary
+  (`z80/z80_ops.c`, before the opcode is fetched) and at each
+  `readbyte` and `writebyte` the processor makes (`memory_pages.c`),
+  Fuse calls the adapter if anything is tracing or watching that kind.
+  That is the whole patch: the values a watch reports are readbyte's
+  and writebyte's own, so no second path through the memory system was
+  needed. The opcode fetch is `readbyte_internal` and is not a read,
+  as it is not for Fuse's own debugger's read breakpoints; an exec
+  watch is the instruction about to run, at its first byte. A read or
+  write with no instruction of its own (an accepted interrupt's stack
+  pushes, between instructions) is reported with the previous
+  instruction's address, and a write the processor attempts to ROM is
+  reported like any other: it changes nothing, as it always did.
+- **Everything behind the calls is the adapter's** (`cinterface.c`):
+  an 8 MiB invisible trace buffer with its counters, a watch table of
+  64 addresses a kind (a full table refuses; it never drops a watch in
+  silence), an any-address flag a kind, the callback address and the
+  current instruction's address, all invisible, so no savestate
+  carries them and a load keeps the watches and the tracing wish, as
+  the engine promises. One scope, **System Bus**: the addresses the
+  processor sees, the same ones a game uses. Reads may be given
+  another byte and writes likewise (`GetMemoryCallbackReplaceable`
+  says kinds 1 and 2); what the caller puts in the slot is what the
+  processor then reads or writes.
+- **A trace line** is made before the instruction runs, with Fuse's
+  own disassembler for the instruction and its length, and reads
+  memory through `readbyte_internal`, so making one touches neither
+  the machine nor its timing:
+  `PC:0038 OP:F5 PUSH AF` then a tab, then `AF:.. BC:.. DE:.. HL:..
+  IX:.. IY:.. SP:..`. The header says so. On overflow lines stop and
+  the flag is set; what fit is still drained.
+- **The registers** are the eight 8-bit registers and their shadows,
+  IX, IY, SP, PC, I and R (22), writable as Fuse's debugger writes
+  them, with roles `pc PC`, `sp SP`, `flags F`. There is no
+  executed-cycles export: Fuse's `tstates` count from the last
+  interrupt, not from power-on, so no honest total is at hand.
+- **What it costs.** Making a line is a disassembly and a `snprintf`
+  an instruction: on this machine (WSL, December 2026) one traced
+  frame of the tape's program took about 50 ms against about 2.4 ms
+  untraced. `trace_cpu`'s usual ask is a frame or two; tracing for
+  minutes is possible and slow, and the buffer holds several frames
+  undrained (105,439 lines fit in the gate's held-traces run before
+  the flag was set at 20 frames).
+
+Measured (2026-12-11), gate with `CHIMERA_ROOT` set (the SE in
+`chimera-csx`'s headless runner), the game supplied
+(`FUSE_TEST_GAME`, Manic Miner's tape) and the Pentagon's and
+Scorpion's ROMs supplied (`FUSE_TEST_ROMS`): **25 ok, 0 failed,
+0 skipped** (the twenty-fifth is upstream `frontend:turbo-states`,
+28d9f01: states a Turbo seek stores are the same bytes stored drawn)
+- all sixteen machines run in the machines and state
+legs, Fuse's unit tests pass, and the firmware leg's handed-over
+branch runs. (Without the ROMs the unit-test leg skips and twelve
+machines run; without the game that leg skips too.) The eight new legs are
+`trace:available`, `trace:lines`, `trace:determinism`,
+`trace:overflow`, `registers:write`, `watch:accesses`, `watch:full`
+and `watch:load`. Their oracles: every line's shape and the interrupt
+handler's `PUSH AF` at 0038 as the first traced instruction;
+exec-watch hits over three frames equalling the traced instructions
+(23,415); a replaced write (0xFF for the byte CLS writes at 4000)
+changing the screen; PC set to 0 restarting the machine. Each was
+seen to fail once: with the trace's PC printed one too high and
+write replacement dropped, `trace:lines` and `watch:accesses` failed
+and the other twenty passed; both were put back and the gate passed
+whole. The package's sha1 is the same before that breakage and after
+its revert (`f61a9370...`), as it should be.
+
+Also tried by hand, once, through the windowless MCP server
+(`chimera-mcp --cores ... --work ...`) against the packaged core and
+the tests' tape on the SE: `trace_memory` for writes to 4000 from
+frame 0 reported 3 hits with `pc_reported` true, the first at frame
+54 from PC 0E59, which `trace_cpu` shows as `LD (HL),B` with HL=4000;
+an exec trace at that PC, a filtered `trace_cpu` for `PC:0038`, and
+`registers` by role (pc, sp, flags) all answered; a scope that does
+not exist was named in the refusal; and the frame and the first 64
+bytes of RAM were the same after every trace as before it.
+
+The window test too, now that the Qt window is found: the prebuilt
+upstream window binary in `~/chimera-build/source/ui/chimera` in WSL
+(the CSX checkout has no Qt window - its window is the WinForms one -
+so the binary was run through a shim root laid out as the script
+expects, `build/meson-linux/source/ui/chimera`,
+`build/dll/chimera-run`, `build/Cores/`). `run-frontend.sh` passes
+**3 ok, 0 failed**, and `trace_cpu` and `registers` called through
+that window's own MCP server (`--mcp-server --mcp-allow-changes`)
+answer with this core's lines and roles. The Trace Logger window
+itself has still not been looked at by eye.
+
+A game traced, by hand: Manic Miner (its tape, played as the gate
+plays it) traced for two frames while Willy walks, 8,351 lines,
+native and sandbox the same file, every line of the shape above; and
+the same one-frame check on Dizzy, Driar and EXO-TICAL (tapes supplied
+for the tests) - loads, traces, identical in both builds.
+
+The Pentagon's and Scorpion's machines traced too, once their ROMs
+were supplied: one traced frame on the Pentagon, the Pentagon 512
+and the Scorpion, native and sandbox the same trace file - and the
+gate's machines legs now run all sixteen machines (that also
+exposed, and fixed, a quoting bug in the gate script: a ROMs folder
+whose path holds a space was word-split, and the state leg could
+pass on two empty outputs; it now says so).
+
 ## What is not done
 
 - Discs with programs on them, on any machine.
@@ -258,6 +367,11 @@ into.
   asked for input.
 - Fuse's own recorded input files (`.rzx`) are not played.
 - Nobody has played anything in Chimera's window by hand.
+- No executed-cycles total is exported (see "The trace, the watches
+  and the registers": Fuse's `tstates` are per-frame), and the Trace
+  Logger window has not been looked at by eye (its lines are verified
+  through the gate, the headless MCP server and the window's MCP
+  server).
 
 ## What is the owner's
 
